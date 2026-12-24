@@ -160,10 +160,17 @@
     toastTimer = setTimeout(function () { t.hidden = true; }, 2600);
   }
 
-  /* ---------------- sound ---------------- */
+  /* ---------------- voice: recorded clips first, device TTS as fallback ---------------- */
 
   var voices = [];
   var hintedNoVoice = false;
+
+  var CLIP_DIR = 'audio/';
+  var clipCache = {};      // id -> <audio> element (created lazily, preload=auto)
+  var clipMissing = {};    // id -> true once the file 404s or cannot play
+  var currentClip = null;
+  var clipLog = [];        // ids played, newest last (debug / verification)
+  var clipStats = { played: 0, failed: 0, fallbacks: 0 };
 
   function loadVoices() {
     try { voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : []; }
@@ -186,6 +193,66 @@
     return !!(window.speechSynthesis && window.SpeechSynthesisUtterance);
   }
 
+  /* clip ids: l01..l28 + -name / -sound / -word, n00..n10, p-* for praise and prompts */
+  function letterClip(idx, part) {
+    return 'l' + (idx + 1 < 10 ? '0' : '') + (idx + 1) + '-' + part;
+  }
+
+  function numberClip(n) { return 'n' + (n < 10 ? '0' : '') + n; }
+
+  function wordClip(word) {
+    for (var i = 0; i < LETTERS.length; i++) if (LETTERS[i].word === word) return letterClip(i, 'word');
+    return null;
+  }
+
+  function nameClip(name) {
+    for (var i = 0; i < LETTERS.length; i++) if (LETTERS[i].name === name) return letterClip(i, 'name');
+    return null;
+  }
+
+  function clipEl(id) {
+    var a = clipCache[id];
+    if (a) return a;
+    a = new Audio(CLIP_DIR + id + '.mp3');
+    a.preload = 'auto';
+    clipCache[id] = a;
+    return a;
+  }
+
+  function preloadClips(ids) {
+    for (var i = 0; i < ids.length; i++) if (ids[i]) clipEl(ids[i]);
+  }
+
+  function preloadLessonClips(mode, idx) {
+    var ids = [];
+    function around(list, pick) {
+      [idx - 1, idx, idx + 1].forEach(function (k) {
+        if (k < 0 || k >= list.length) return;
+        ids = ids.concat(pick(list[k], k));
+      });
+    }
+    if (mode === 'letters') {
+      around(LETTERS, function (L, k) {
+        return [letterClip(k, 'name'), letterClip(k, 'sound'), letterClip(k, 'word')];
+      });
+    } else if (mode === 'numbers') {
+      around(NUMBERS, function (N) { return [numberClip(N.n)]; });
+    }
+    preloadClips(ids);
+  }
+
+  function stopClip() {
+    if (!currentClip) return;
+    try { currentClip.pause(); } catch (e) {}
+    try { currentClip.currentTime = 0; } catch (e) {}
+    currentClip = null;
+  }
+
+  function stopSpeech() {
+    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
+  }
+
+  /* device speech synthesis: fallback only, used when a clip is missing */
   function speak(text, opts) {
     if (!state.sound || !text) return false;
     if (!canSpeak()) { noVoiceHint(); return false; }
@@ -204,27 +271,53 @@
     } catch (e) { return false; }
   }
 
-  function speakSeq(list) {
+  /* play one recorded clip; if it is missing or will not play, speak the text instead */
+  function say(clipId, text, opts, onDone) {
+    if (!state.sound) { if (onDone) onDone(); return false; }
+    stopSpeech();
+    if (!clipId || clipMissing[clipId]) {
+      if (text) { speak(text, opts); clipStats.fallbacks++; }
+      if (onDone) onDone();
+      return false;
+    }
+    var a = clipEl(clipId);
+    stopClip();
+    currentClip = a;
+    clipStats.played++;
+    clipLog.push(clipId);
+    if (clipLog.length > 60) clipLog.shift();
+
+    var done = false;
+    function finish() { if (done) return; done = true; if (onDone) onDone(); }
+    function fail() {
+      if (done) return;
+      clipMissing[clipId] = true;
+      clipStats.failed++;
+      if (currentClip === a) currentClip = null;
+      if (text) { speak(text, opts); clipStats.fallbacks++; }
+      finish();
+    }
+    a.onended = finish;
+    a.onerror = fail;
+    try { a.currentTime = 0; } catch (e) {}
+    try {
+      var p = a.play();
+      if (p && p.catch) p.catch(fail);
+    } catch (e) { fail(); }
+    return true;
+  }
+
+  /* play clips in order: list items are { id, text } (text is the fallback wording) */
+  function saySeq(list) {
     if (!state.sound || !list || !list.length) return;
-    if (!canSpeak()) { noVoiceHint(); return; }
-    try { window.speechSynthesis.cancel(); } catch (e) {}
+    stopSpeech();
+    stopClip();
     var i = 0;
     function next() {
-      while (i < list.length && !list[i]) i++;
-      if (i >= list.length) return;
-      var txt = list[i++];
-      try {
-        var u = new window.SpeechSynthesisUtterance(txt);
-        u.lang = 'ar-SA';
-        var v = arabicVoice();
-        if (v) u.voice = v;
-        u.rate = 0.82;
-        u.pitch = 1.1;
-        u.onend = function () { setTimeout(next, 200); };
-        u.onerror = function () { setTimeout(next, 200); };
-        if (!v) noVoiceHint();
-        window.speechSynthesis.speak(u);
-      } catch (e) { /* ignore */ }
+      if (i >= list.length || !state.sound) return;
+      var it = list[i++];
+      if (typeof it === 'string') it = { id: null, text: it };
+      say(it.id, it.text, null, next);
     }
     next();
   }
@@ -1071,7 +1164,9 @@
       if (T.stage === 'watch') r.watch = true;
       if (stars > (r.stars || 0)) { r.stars = stars; saveState(); }
       chime();
-      speak(stars >= 2 ? 'برافو' : 'مزيان');
+      if (stars >= 3) say('p-bravo', 'برافو');
+      else if (stars === 2) say('p-mazyan', 'مزيان');
+      else say('p-tryagain', 'عاود، قريب');
       awardSticker(false);
       refreshBadges();
       paintHeaderStars();
@@ -1283,7 +1378,9 @@
       name = L.name;
       emoji = L.emoji;
       wordTxt = L.word;
-      speakList = [L.name, L.sound, L.word];
+      speakList = [{ id: letterClip(idx, 'name'), text: L.name },
+                  { id: letterClip(idx, 'sound'), text: L.sound },
+                  { id: letterClip(idx, 'word'), text: L.word }];
     } else if (mode === 'numbers') {
       var N = NUMBERS[idx];
       target = makeNumberTarget(N);
@@ -1292,7 +1389,7 @@
       name = N.name;
       emoji = N.n === 0 ? '' : new Array(N.n + 1).join('🍎');
       wordTxt = N.n === 0 ? 'ما كاين والو' : '';
-      speakList = [N.name];
+      speakList = [{ id: numberClip(N.n), text: N.name }];
     } else {
       var S = SHAPES[idx];
       target = makeShapeTarget(S);
@@ -1304,7 +1401,7 @@
       name = S.name;
       emoji = '';
       wordTxt = S.hint;
-      speakList = [S.hint];
+      speakList = [{ id: null, text: S.hint }];
     }
 
     $('traceName').textContent = name;
@@ -1313,16 +1410,17 @@
     $('traceEmoji').style.fontSize = emoji.length > 6 ? '13px' : '17px';
 
     $('btnSpeak').onclick = function () {
-      speakSeq(speakList);
+      saySeq(speakList);
     };
 
     setStageButtons('watch');
     go('scr-trace');
+    preloadLessonClips(mode, idx);
     setTarget(target, 'watch');
     paintStars(0);
     $('padHint').textContent = 'شوف كيفاش كيتكتب';
     setMsg(mode === 'shapes' ? 'شوف الشكل، ونكتبوه من اليمين للشمال' : 'شوف الحرف، ونكتبوه من اليمين للشمال');
-    speakSeq(speakList);
+    saySeq(speakList);
     paintHeaderStars();
   }
 
@@ -1349,7 +1447,10 @@
     else if (stage === 'trace') setMsg('تبع النقط بالصبع');
     else setMsg('كتب الحرف بوحدك');
     paintStars(0);
-    if (stage !== 'watch') speak(stage === 'write' ? 'كتب بوحدك' : 'تبع الحرف بصبعك');
+    if (stage !== 'watch') {
+      say(stage === 'write' ? 'p-write' : 'p-trace',
+          stage === 'write' ? 'كتب بوحدك' : 'تبع الحرف بصبعك');
+    }
   }
 
   function nextLesson() {
@@ -1390,7 +1491,7 @@
     $('pickPic').textContent = L.emoji;
     $('pickWord').textContent = '';
     $('pickMsg').textContent = 'سمع الكلمة وعيّط على الحرف';
-    $('pickPic').onclick = function () { speak(L.word); };
+    $('pickPic').onclick = function () { say(wordClip(L.word), L.word); };
 
     var opts = [L];
     while (opts.length < 3) {
@@ -1409,7 +1510,8 @@
       box.appendChild(b);
     });
 
-    speak(L.word);
+    preloadClips([wordClip(L.word)]);
+    say(wordClip(L.word), L.word);
   }
 
   function answerPick(o, b) {
@@ -1421,7 +1523,7 @@
       $('pickWord').textContent = L.word;
       $('pickMsg').textContent = 'برافو! ' + L.word + ' كتبدا بـ ' + L.name;
       chime();
-      speak('برافو، ' + L.word);
+      saySeq([{ id: 'p-bravo', text: 'برافو' }, { id: wordClip(L.word), text: L.word }]);
       state.games.pick = (state.games.pick | 0) + 1;
       saveState();
       awardSticker(false);
@@ -1432,7 +1534,7 @@
       setTimeout(function () { b.classList.remove('bad'); }, 460);
       soft();
       $('pickMsg').textContent = 'شوف مزيان، عاود جرب';
-      speak(L.word);
+      say(wordClip(L.word), L.word);
     }
   }
 
@@ -1473,10 +1575,10 @@
       slot.classList.add('filled');
       order.next++;
       pop();
-      speak(L.name);
+      say(nameClip(L.name), L.name);
       if (order.next === order.seq.length) {
         chime();
-        speak('برافو');
+        say('p-bravo', 'برافو');
         state.games.order = (state.games.order | 0) + 1;
         saveState();
         awardSticker(false);
@@ -1533,7 +1635,7 @@
     var vn = $('voiceNote');
     if (vn) {
       loadVoices();
-      vn.hidden = !!arabicVoice();
+      vn.hidden = !clipStats.failed;
     }
   }
 
@@ -1551,7 +1653,8 @@
     saveState();
     paintSoundButtons();
     if (!state.sound) {
-      try { window.speechSynthesis.cancel(); } catch (e) {}
+      stopClip();
+      stopSpeech();
       toast('الأصوات مطفية');
     } else {
       toast('الأصوات مفعّلة');
@@ -1634,13 +1737,22 @@
       setTimeout(function () { if (currentScreen === 'scr-trace') sizePad(); }, 200);
     });
 
-    // unlock the audio context on the first touch
-    var unlocked = false;
+    // unlock the audio context on the first touch, and greet once with the mascot clip
+    var unlocked = false, welcomed = false;
     document.addEventListener('pointerdown', function () {
-      if (unlocked) return;
-      unlocked = true;
-      ac();
+      if (!unlocked) {
+        unlocked = true;
+        ac();
+      }
+      if (welcomed || currentScreen !== 'scr-home') return;
+      welcomed = true;
+      say('p-welcome', 'مرحبا');
     }, { passive: true });
+
+    // praise clips are tiny: warm them up once the app is idle
+    var warm = function () { preloadClips(['p-bravo', 'p-mazyan', 'p-tryagain', 'p-welcome', 'p-trace', 'p-write']); };
+    if (window.requestIdleCallback) window.requestIdleCallback(warm);
+    else setTimeout(warm, 1500);
   }
 
   /* ---------------- debug / test hook ---------------- */
@@ -1662,6 +1774,11 @@
       hasArabicVoice: function () { loadVoices(); return !!arabicVoice(); },
       soundOn: function () { return state.sound; },
       speak: function (t) { return speak(t); },
+      clips: function () {
+        return { log: clipLog.slice(-20), missing: Object.keys(clipMissing),
+                 stats: { played: clipStats.played, failed: clipStats.failed, fallbacks: clipStats.fallbacks },
+                 preloaded: Object.keys(clipCache) };
+      },
       lastResult: function () { return T.result; },
       strokeCount: function () { return T.strokes.length; },
       pickAnswer: function () { return pick.letter ? pick.letter.ch : null; },
