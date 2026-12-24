@@ -170,7 +170,7 @@
   var clipMissing = {};    // id -> true once the file 404s or cannot play
   var currentClip = null;
   var clipLog = [];        // ids played, newest last (debug / verification)
-  var clipStats = { played: 0, failed: 0, fallbacks: 0 };
+  var clipStats = { played: 0, failed: 0, fallbacks: 0, ended: 0 };
 
   function loadVoices() {
     try { voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : []; }
@@ -288,7 +288,7 @@
     if (clipLog.length > 60) clipLog.shift();
 
     var done = false;
-    function finish() { if (done) return; done = true; if (onDone) onDone(); }
+    function finish() { if (done) return; done = true; clipStats.ended++; if (onDone) onDone(); }
     function fail() {
       if (done) return;
       clipMissing[clipId] = true;
@@ -1775,8 +1775,15 @@
       soundOn: function () { return state.sound; },
       speak: function (t) { return speak(t); },
       clips: function () {
-        return { log: clipLog.slice(-20), missing: Object.keys(clipMissing),
-                 stats: { played: clipStats.played, failed: clipStats.failed, fallbacks: clipStats.fallbacks },
+        var cur = currentClip ? {
+          file: String(currentClip.src).split('/').pop(),
+          t: Math.round(currentClip.currentTime * 100) / 100,
+          dur: Math.round((currentClip.duration || 0) * 100) / 100,
+          paused: currentClip.paused
+        } : null;
+        return { log: clipLog.slice(-20), current: cur, missing: Object.keys(clipMissing),
+                 stats: { played: clipStats.played, ended: clipStats.ended, failed: clipStats.failed,
+                          fallbacks: clipStats.fallbacks },
                  preloaded: Object.keys(clipCache) };
       },
       lastResult: function () { return T.result; },
