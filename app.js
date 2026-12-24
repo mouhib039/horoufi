@@ -369,15 +369,16 @@
 
   var FONT = '"Noto Naskh Arabic","Amiri","Traditional Arabic","Noto Sans Arabic","Droid Arabic Naskh","Segoe UI",serif';
   var MASK_DENSITY = 380;
-  var FIT = 0.84;
+  var FIT = 0.78;
 
   function maskDims(cssW, cssH) {
     var s = MASK_DENSITY / Math.min(cssW, cssH);
     return { MW: Math.max(120, Math.round(cssW * s)), MH: Math.max(120, Math.round(cssH * s)) };
   }
 
-  function glyphFit(ch, MW, MH) {
-    var S = 900;
+  // Measure the glyph on a canvas with plenty of headroom, so tall letters
+  // (أ and its hamza) and deep descenders (ج) are never clipped while measuring.
+  function measureGlyph(ch, S, basePx) {
     var c = document.createElement('canvas');
     c.width = S; c.height = S;
     var g = c.getContext('2d', { willReadFrequently: true });
@@ -385,7 +386,7 @@
     g.textAlign = 'center';
     g.textBaseline = 'middle';
     g.direction = 'rtl';
-    g.font = '700 700px ' + FONT;
+    g.font = '700 ' + basePx + 'px ' + FONT;
     g.fillText(ch, S / 2, S / 2);
 
     var d = g.getImageData(0, 0, S, S).data;
@@ -402,14 +403,64 @@
       }
     }
     if (maxX < minX || maxY < minY) return null;
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
+  }
 
-    var bw = maxX - minX + 1, bh = maxY - minY + 1;
+  function glyphFit(ch, MW, MH) {
+    var S = 1400, basePx = 620;
+    var b = measureGlyph(ch, S, basePx);
+    if (!b) return null;
+    var bw = b.maxX - b.minX + 1, bh = b.maxY - b.minY + 1;
     var k = Math.min((MW * FIT) / bw, (MH * FIT) / bh);
     return {
-      fontPx: 700 * k,
-      ax: MW / 2 - k * ((minX + maxX + 1) / 2 - S / 2),
-      ay: MH / 2 - k * ((minY + maxY + 1) / 2 - S / 2)
+      fontPx: basePx * k,
+      ax: MW / 2 - k * ((b.minX + b.maxX + 1) / 2 - S / 2),
+      ay: MH / 2 - k * ((b.minY + b.maxY + 1) / 2 - S / 2)
     };
+  }
+
+  function glyphBox(ch, fit, MW, MH) {
+    var c = document.createElement('canvas');
+    c.width = MW; c.height = MH;
+    var g = c.getContext('2d', { willReadFrequently: true });
+    paintGlyph(g, ch, fit);
+    var d = g.getImageData(0, 0, MW, MH).data;
+    var minX = MW, minY = MH, maxX = -1, maxY = -1, x, y, row;
+    for (y = 0; y < MH; y++) {
+      row = y * MW;
+      for (x = 0; x < MW; x++) {
+        if (d[(row + x) * 4 + 3] > 40) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+    if (maxX < minX || maxY < minY) return null;
+    return [minX, minY, maxX, maxY];
+  }
+
+  // Paint the letter, measure what really landed, then correct size and position.
+  // Whatever the device font does with the glyph, the whole letter ends up inside
+  // the card and centred.
+  function fitGlyph(ch, MW, MH) {
+    var fit = glyphFit(ch, MW, MH);
+    if (!fit) return null;
+    for (var i = 0; i < 4; i++) {
+      var box = glyphBox(ch, fit, MW, MH);
+      if (!box) return null;
+      var bw = box[2] - box[0] + 1, bh = box[3] - box[1] + 1;
+      var sc = Math.min((MW * FIT) / bw, (MH * FIT) / bh);
+      var cx = (box[0] + box[2] + 1) / 2, cy = (box[1] + box[3] + 1) / 2;
+      if (Math.abs(sc - 1) < 0.003 && Math.abs(cx - MW / 2) < 0.8 && Math.abs(cy - MH / 2) < 0.8) break;
+      fit = {
+        fontPx: fit.fontPx * sc,
+        ax: MW / 2 - (cx - fit.ax) * sc,
+        ay: MH / 2 - (cy - fit.ay) * sc
+      };
+    }
+    return fit;
   }
 
   function paintGlyph(g, ch, fit, color) {
@@ -533,7 +584,7 @@
     if (maskCache[key]) return maskCache[key];
     var m;
     if (target.kind !== 'shape') {
-      var fit = glyphFit(target.ch, MW, MH);
+      var fit = fitGlyph(target.ch, MW, MH);
       if (!fit) {
         m = { MW: MW, MH: MH, ok: false, fit: null,
               bits: new Uint8Array(MW * MH), core: new Uint8Array(MW * MH),
@@ -711,7 +762,10 @@
     var skel = thinMask(m.bits, m.MW, m.MH);
     var skelComps = componentsOf(skel, m.MW, m.MH, 8);
     if (skelComps.length) comps = skelComps;
+    // write the letter body first, then its dots and hamza: biggest part leads,
+    // then top to bottom, right to left (Arabic writes right to left)
     comps.sort(function (a, b) {
+      if (a.length !== b.length) return b.length - a.length;
       var d = minYof(a, m.MW) - minYof(b, m.MW);
       if (d) return d;
       return maxXof(b, m.MW) - maxXof(a, m.MW);
@@ -731,7 +785,7 @@
   var T = {
     canvas: null, ctx: null, dpr: 1, cssW: 0, cssH: 0, MW: 0, MH: 0,
     target: null, stage: 'watch', strokes: [], drawing: false,
-    result: null, anim: null, watchP: 0, raf: 0, paths: null, mask: null
+    result: null, anim: null, watchP: 0, raf: 0, paths: null, mask: null, layer: null
   };
 
   function padInit() {
@@ -762,7 +816,7 @@
     T.canvas.height = Math.round(h * T.dpr);
     var d = maskDims(w, h);
     T.MW = d.MW; T.MH = d.MH;
-    T.mask = null; T.paths = null;
+    T.mask = null; T.paths = null; T.layer = null;
     if (T.target) {
       T.mask = maskFor(T.target, T.MW, T.MH);
       T.paths = pathsFor(T.target, T.mask);
@@ -777,6 +831,7 @@
     T.result = null;
     T.mask = null;
     T.paths = null;
+    T.layer = null;
     stopWatch();
     sizePad();
     if (T.mask) T.paths = pathsFor(target, T.mask);
@@ -789,6 +844,7 @@
     T.strokes = [];
     T.result = null;
     stopWatch();
+    $('btnReplay').hidden = true;
     redraw();
     if (stage === 'watch') startWatch();
     var hint = $('padHint');
@@ -845,10 +901,9 @@
     if (!T.target) return;
     if (!T.mask) { T.mask = maskFor(T.target, T.MW, T.MH); }
 
-    var k = W / T.MW;
-
     if (T.stage === 'watch') {
-      drawGuide(0.10, false);
+      // the whole letter stays visible, the animation writes over it
+      drawGuide(1, false);
       drawWatch(T.watchP);
       return;
     }
@@ -869,7 +924,7 @@
     if (t.kind !== 'shape') {
       var fit = T.mask && T.mask.fit;
       if (!fit) { ctx.restore(); return; }
-      paintGlyph(ctx, t.ch, fit, 'rgba(124,92,255,' + (0.10 * strength).toFixed(3) + ')');
+      paintGlyph(ctx, t.ch, fit, 'rgba(124,92,255,' + (0.17 * strength).toFixed(3) + ')');
       if (dashed) {
         ctx.strokeStyle = 'rgba(124,92,255,' + (0.55 * strength).toFixed(3) + ')';
         ctx.lineWidth = Math.max(0.8, (2.2 * T.dpr) / k);
@@ -968,6 +1023,39 @@
     T.raf = requestAnimationFrame(watchFrame);
   }
 
+  function strokePaths(ctx, partial, width, style) {
+    ctx.strokeStyle = style;
+    ctx.lineWidth = width;
+    ctx.lineJoin = 'round';
+    ctx.lineCap = 'round';
+    for (var i = 0; i < partial.length; i++) {
+      var pts = partial[i];
+      if (pts.length < 2) continue;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      for (var j = 1; j < pts.length; j++) ctx.lineTo(pts[j][0], pts[j][1]);
+      ctx.stroke();
+    }
+  }
+
+  function watchGlyphLayer() {
+    var W = T.canvas.width, H = T.canvas.height;
+    var key = T.target.key + '|' + W + 'x' + H + '|' + T.mask.fit.fontPx.toFixed(2);
+    if (T.layer && T.layer.key === key) return T.layer;
+    var glyph = document.createElement('canvas');
+    glyph.width = W; glyph.height = H;
+    var g = glyph.getContext('2d');
+    var k = W / T.MW;
+    g.save();
+    g.scale(k, k);
+    paintGlyph(g, T.target.ch, T.mask.fit, '#7c5cff');
+    g.restore();
+    var frame = document.createElement('canvas');
+    frame.width = W; frame.height = H;
+    T.layer = { key: key, glyph: glyph, frame: frame };
+    return T.layer;
+  }
+
   function drawWatch(p) {
     if (!T.paths || !T.paths.length) return;
     var a = T.anim;
@@ -977,54 +1065,70 @@
 
     var W = T.canvas.width, H = T.canvas.height;
     var ctx = T.ctx;
-    var budget = total * Math.max(0, Math.min(1, p));
-    var head = null;
+    var prog = Math.max(0, Math.min(1, p));
+    var budget = total * prog;
+    var partial = [], head = null, i, j;
 
-    ctx.save();
-    ctx.lineJoin = 'round';
-    ctx.lineCap = 'round';
-    ctx.lineWidth = Math.max(7, 0.05 * Math.min(W, H));
-    ctx.strokeStyle = 'rgba(124,92,255,.9)';
-
-    for (var i = 0; i < T.paths.length; i++) {
+    // the part of the stroke path written so far, in device pixels
+    for (i = 0; i < T.paths.length; i++) {
       var poly = T.paths[i];
       var pl = lens[i];
       if (budget <= 0) break;
       var part = Math.min(pl, budget);
       budget -= part;
       var ratio = pl > 0 ? part / pl : 1;
-      ctx.beginPath();
-      ctx.moveTo(poly[0][0] * W, poly[0][1] * H);
       var run = 0;
-      for (var j = 1; j < poly.length; j++) {
+      var pts = [[poly[0][0] * W, poly[0][1] * H]];
+      for (j = 1; j < poly.length; j++) {
         var segLen = Math.hypot(poly[j][0] - poly[j - 1][0], poly[j][1] - poly[j - 1][1]);
         if (run + segLen >= pl * ratio) {
           var need = pl * ratio - run;
           var f = segLen > 0 ? need / segLen : 0;
-          var px = poly[j - 1][0] + (poly[j][0] - poly[j - 1][0]) * f;
-          var py = poly[j - 1][1] + (poly[j][1] - poly[j - 1][1]) * f;
-          ctx.lineTo(px * W, py * H);
-          head = { x: px * W, y: py * H, dx: poly[j][0] - poly[j - 1][0], dy: poly[j][1] - poly[j - 1][1] };
+          var px = (poly[j - 1][0] + (poly[j][0] - poly[j - 1][0]) * f) * W;
+          var py = (poly[j - 1][1] + (poly[j][1] - poly[j - 1][1]) * f) * H;
+          pts.push([px, py]);
+          head = { x: px, y: py };
           break;
         }
-        ctx.lineTo(poly[j][0] * W, poly[j][1] * H);
+        pts.push([poly[j][0] * W, poly[j][1] * H]);
         run += segLen;
-        head = { x: poly[j][0] * W, y: poly[j][1] * H,
-                 dx: poly[j][0] - poly[j - 1][0], dy: poly[j][1] - poly[j - 1][1] };
+        head = { x: poly[j][0] * W, y: poly[j][1] * H };
       }
-      ctx.stroke();
+      if (pts.length > 1) partial.push(pts);
     }
 
-    // arrows showing the direction of writing
-    var marks = [0.3, 0.62, 0.9];
-    for (var m = 0; m < marks.length; m++) {
-      var pt = pointAt(lens, total, marks[m] * Math.max(0.0001, p));
-      if (!pt) continue;
-      arrowHead(ctx, pt.x * W, pt.y * H, pt.dx, pt.dy, Math.max(10, 0.05 * Math.min(W, H)));
+    var thin = Math.min(W, H);
+
+    if (T.target.kind === 'shape') {
+      ctx.save();
+      strokePaths(ctx, partial, Math.max(7, 0.05 * thin), 'rgba(124,92,255,.9)');
+      var marks = [0.3, 0.62, 0.9];
+      for (var m = 0; m < marks.length; m++) {
+        var pt = pointAt(lens, total, marks[m] * Math.max(0.0001, prog));
+        if (!pt) continue;
+        arrowHead(ctx, pt.x * W, pt.y * H, pt.dx, pt.dy, Math.max(10, 0.05 * thin));
+      }
+      ctx.restore();
+    } else if (T.mask && T.mask.fit) {
+      // write the letter itself in stroke order instead of drawing a bare centre line
+      var L = watchGlyphLayer();
+      if (prog >= 0.999) {
+        ctx.drawImage(L.glyph, 0, 0);
+      } else {
+        var fr = L.frame.getContext('2d');
+        fr.setTransform(1, 0, 0, 1, 0, 0);
+        fr.globalCompositeOperation = 'source-over';
+        fr.clearRect(0, 0, W, H);
+        fr.drawImage(L.glyph, 0, 0);
+        fr.globalCompositeOperation = 'destination-in';
+        strokePaths(fr, partial, Math.max(0.20 * thin, 48), '#000');
+        fr.globalCompositeOperation = 'source-over';
+        ctx.drawImage(L.frame, 0, 0);
+      }
     }
 
     if (head) {
-      var r = Math.max(9, 0.038 * Math.min(W, H));
+      var r = Math.max(9, 0.038 * thin);
       ctx.beginPath();
       ctx.arc(head.x, head.y, r, 0, Math.PI * 2);
       ctx.fillStyle = '#ff6b9d';
@@ -1033,7 +1137,6 @@
       ctx.strokeStyle = '#fff';
       ctx.stroke();
     }
-    ctx.restore();
   }
 
   function pointAt(lens, total, f) {
@@ -1324,9 +1427,9 @@
 
     $('homeLettersSub').textContent = dl + ' من ' + LETTERS.length + ' كملتي';
     $('homeNumbersSub').textContent = dn + ' من ' + NUMBERS.length + ' كملتي';
-    $('lettersCount').textContent = dl + ' / ' + LETTERS.length;
-    $('numbersCount').textContent = dn + ' / ' + NUMBERS.length;
-    $('shapesCount').textContent = ds + ' / ' + SHAPES.length;
+    $('lettersCount').textContent = dl + ' من ' + LETTERS.length;
+    $('numbersCount').textContent = dn + ' من ' + NUMBERS.length;
+    $('shapesCount').textContent = ds + ' من ' + SHAPES.length;
 
     var cells = document.querySelectorAll('#lettersGrid .cell');
     for (var i = 0; i < cells.length && i < LETTERS.length; i++) {
